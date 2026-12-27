@@ -22,6 +22,7 @@ import (
 	authapi "github.com/SORNISITH/auth-api"
 	dbtable "github.com/SORNISITH/db-table"
 	guardapi "github.com/SORNISITH/guard-api"
+	"github.com/SORNISITH/kit"
 	"github.com/gin-gonic/gin"
 )
 
@@ -299,12 +300,12 @@ func bad(text string) error { return &Error{http.StatusBadRequest, text} }
 
 // clean [Private]: removes spaces around the text and letters that databases refuse, and checks its length.
 func clean(name string, text *string, size int, required bool) error {
-	*text = strings.TrimSpace(strings.ReplaceAll(strings.ToValidUTF8(*text, ""), "\x00", ""))
+	var err error
+	if *text, err = kit.Text(*text, size); err != nil {
+		return bad(name + ": " + err.Error())
+	}
 	if required && *text == "" {
 		return bad(name + " is required")
-	}
-	if len([]rune(*text)) > size {
-		return bad(fmt.Sprintf("%s: %d characters at most", name, size))
 	}
 	return nil
 }
