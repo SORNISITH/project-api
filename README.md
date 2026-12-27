@@ -94,6 +94,5 @@ authapi.Config{OnDelete: func(ctx context.Context, u authapi.User) error { retur
 
 - Without `Key` everybody who reads the database can open the links. With another `Key` the links still work, but the team cannot copy them: make new ones.
 - Who has the secret link is the client: send it only to them, make a new one when it is lost.
-- The secret code is readable in the database.
 - Lists: 500 projects and people, 1000 tasks, 200 approvals and messages of a project.
 - `ci` is a link, the state of a build is not read.
