@@ -222,3 +222,47 @@ func TestProjectStory(t *testing.T) {
 		}
 	})
 }
+
+func TestSealedLinks(t *testing.T) {
+	eachDatabase(t, func(t *testing.T, db *sql.DB, dialect, prefix string) {
+		ctx := t.Context()
+		start := func(key string) (*Module, func(code string) int) {
+			t.Helper()
+			r := gin.New()
+			m := New(Config{Router: r, Auth: signedIn{}, DB: db, Dialect: dialect, TablePrefix: prefix, Key: []byte(key)})
+			if err := m.Init(); err != nil {
+				t.Fatal(err)
+			}
+			return m, func(code string) int {
+				q := httptest.NewRequest("GET", "/api/projects/client", nil)
+				q.Header.Set(CodeHeader, code)
+				w := httptest.NewRecorder()
+				r.ServeHTTP(w, q)
+				return w.Code
+			}
+		}
+		plain, _ := start("")
+		p, err := plain.Create(ctx, Project{Name: "Shop"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		// The first start with a key keeps the old link.
+		m, open := start(strings.Repeat("k", 32))
+		row, err := one(m.projects.Find(ctx, "WHERE id = ?", p.ID))
+		if err != nil || row.Code == p.Code || strings.Contains(row.Sealed, p.Code) || open(p.Code) != 200 || open(row.Code) != 404 {
+			t.Fatal(row, open(p.Code), open(row.Code), err)
+		}
+		if got, err := m.Project(ctx, p.ID); err != nil || got.Code != p.Code || got.Sealed != "" {
+			t.Fatal(got, err)
+		}
+		fresh, err := m.NewCode(ctx, p.ID)
+		if got, e := m.Project(ctx, p.ID); err != nil || e != nil || got.Code != fresh || open(fresh) != 200 || open(p.Code) != 404 {
+			t.Fatal(got, err, e)
+		}
+		// Another key: the link still opens, but nobody can read it.
+		other, open := start(strings.Repeat("x", 32))
+		if got, err := other.Project(ctx, p.ID); err != nil || got.Code != "" || open(fresh) != 200 {
+			t.Fatal(got, err)
+		}
+	})
+}

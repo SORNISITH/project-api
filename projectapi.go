@@ -58,7 +58,8 @@ type Person struct {
 // Project [Public]: the work for one client.
 type Project struct {
 	ID        string `json:"id" db:"id,key,size=40"`
-	Code      string `json:"code,omitempty" db:"code,size=40,unique"` // secret, for the link of the client; only managers get it
+	Code      string `json:"code,omitempty" db:"code,size=40,unique"` // secret, for the link of the client; only managers get it; with Config.Key only its hash is in the database
+	Sealed    string `json:"-" db:"sealed,size=200"`                  // the encrypted code
 	Name      string `json:"name" db:"name,size=200"`
 	Client    string `json:"client" db:"client,size=100"`
 	Email     string `json:"email,omitempty" db:"email,size=254"` // of the client, only for managers
@@ -170,6 +171,7 @@ type Config struct {
 	Stages      []string                           // projectapi.DefaultStages() (default), the first one is for new projects
 	Jobs        []string                           // projectapi.DefaultJobs() (default)
 	Manager     func(user authapi.User) bool       // func(u authapi.User) bool { return perms.Can(u.ID, "projects", "manage") }; use only the ID
+	Key         []byte                             // 32+ secret bytes, kit.Key: encrypts the codes of the secret links; nil -> readable in the database
 	OnEvent     func(ctx context.Context, e Event) // send an email
 	Limit       gin.HandlerFunc                    // guardapi.Limit(60, 60) (default), for the secret link
 	UI          Frontend                           // projectui.New(projectui.Config{}), or nil -> no pages
@@ -260,6 +262,9 @@ func (m *Module) Init() error {
 	defer cancel()
 	if err := errors.Join(m.people.Sync(ctx), m.projects.Sync(ctx), m.members.Sync(ctx), m.tasks.Sync(ctx), m.approvals.Sync(ctx), m.messages.Sync(ctx)); err != nil {
 		return fmt.Errorf("project-api: %w", err)
+	}
+	if err := m.sealOld(ctx); err != nil {
+		return fmt.Errorf("project-api: encrypt the links: %w", err)
 	}
 	if c.Router == nil {
 		return nil
@@ -449,12 +454,16 @@ func (m *Module) Create(ctx context.Context, p Project) (Project, error) {
 	if err := m.check(&p); err != nil {
 		return p, err
 	}
-	return p, m.projects.Insert(ctx, p)
+	row := p
+	row.Code, row.Sealed = m.seal(p.ID, p.Code)
+	return p, m.projects.Insert(ctx, row)
 }
 
-// Project [Public]: returns a project with its secret code.
+// Project [Public]: returns a project with its secret code; the code is empty when Config.Key is another one now.
 func (m *Module) Project(ctx context.Context, id string) (Project, error) {
-	return one(m.projects.Find(ctx, "WHERE id = ?", id))
+	p, err := one(m.projects.Find(ctx, "WHERE id = ?", id))
+	p.Code, p.Sealed = m.unseal(p), ""
+	return p, err
 }
 
 // Change [Public]: changes a project; a new stage is news for the client.
@@ -492,7 +501,8 @@ func (m *Module) Change(ctx context.Context, id string, change func(p *Project) 
 // NewCode [Public]: makes a new secret link, the old one stops working.
 func (m *Module) NewCode(ctx context.Context, id string) (string, error) {
 	code := newID()
-	n, err := m.projects.Exec(ctx, "UPDATE {t} SET code = ? WHERE id = ?", code, id)
+	hash, sealed := m.seal(id, code)
+	n, err := m.projects.Exec(ctx, "UPDATE {t} SET code = ?, sealed = ? WHERE id = ?", hash, sealed, id)
 	if err == nil && n == 0 {
 		err = ErrNotFound
 	}

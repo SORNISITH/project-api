@@ -29,6 +29,7 @@ link := url + "/client#" + p.Code // for the client
 | `Stages` | `[]string` | `projectapi.DefaultStages()`: new, planning, design, build, testing, launch, care |
 | `Jobs` | `[]string` | `projectapi.DefaultJobs()`: developer, tester, designer, lead |
 | `Manager` | `func(user authapi.User) bool` | nobody; people with the role `manager` are managers too |
+| `Key` | `[]byte` | none; 32+ secret bytes: the codes of the secret links are encrypted in the database, old ones at the next start |
 | `OnEvent` | `func(ctx, e Event)` | none; send an email |
 | `Limit` | `gin.HandlerFunc` | `guardapi.Limit(60, 60)`, for the secret link |
 | `UI` | `Frontend` | none; `projectui.New(projectui.Config{})` |
@@ -91,6 +92,7 @@ authapi.Config{OnDelete: func(ctx context.Context, u authapi.User) error { retur
 
 ## Limits
 
+- Without `Key` everybody who reads the database can open the links. With another `Key` the links still work, but the team cannot copy them: make new ones.
 - Who has the secret link is the client: send it only to them, make a new one when it is lost.
 - The secret code is readable in the database.
 - Lists: 500 projects and people, 1000 tasks, 200 approvals and messages of a project.

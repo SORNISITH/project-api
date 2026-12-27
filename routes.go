@@ -72,11 +72,12 @@ func (m *Module) byCode(next func(c *gin.Context, p Project)) gin.HandlerFunc {
 			m.answer(c, nil, ErrNotFound)
 			return
 		}
-		p, err := one(m.projects.Find(c.Request.Context(), "WHERE code = ?", code))
+		p, err := one(m.projects.Find(c.Request.Context(), "WHERE code = ? OR code = ?", code, hashCode(code)))
 		if err != nil {
 			m.answer(c, nil, err)
 			return
 		}
+		p.Code, p.Sealed = code, ""
 		next(c, p)
 	}
 }
