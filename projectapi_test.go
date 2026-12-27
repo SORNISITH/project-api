@@ -44,7 +44,7 @@ func eachDatabase(t *testing.T, test func(t *testing.T, db *sql.DB, dialect, pre
 			}
 			prefix := fmt.Sprintf("nz_t%d_", time.Now().UnixNano()%1e10)
 			t.Cleanup(func() {
-				for _, table := range []string{"people", "projects", "members", "tasks", "approvals", "messages"} {
+				for _, table := range []string{"people", "projects", "members", "tasks", "approvals", "messages", "customers", "roles"} {
 					if _, err := db.DB.Exec("DROP TABLE IF EXISTS " + prefix + table); err != nil {
 						t.Error(err)
 					}
@@ -263,6 +263,175 @@ func TestSealedLinks(t *testing.T) {
 		other, open := start(strings.Repeat("x", 32))
 		if got, err := other.Project(ctx, p.ID); err != nil || got.Code != "" || open(fresh) != 200 {
 			t.Fatal(got, err)
+		}
+	})
+}
+
+func TestRolesCustomersAndLinks(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	eachDatabase(t, func(t *testing.T, db *sql.DB, dialect, prefix string) {
+		r, ctx := gin.New(), t.Context()
+		config := Config{Router: r, Auth: signedIn{}, DB: db, Dialect: dialect, TablePrefix: prefix, Limit: func(*gin.Context) {}, NoClientLogin: true, Key: []byte(strings.Repeat("k", 32)),
+			Manager: func(u authapi.User) bool { return u.ID == "boss" }}
+		m := New(config)
+		if err := m.Init(); err != nil {
+			t.Fatal(err)
+		}
+		call := func(who, method, path, body string, status int, into any) string {
+			t.Helper()
+			q := httptest.NewRequest(method, "/api/projects"+path, strings.NewReader(body))
+			q.Header.Set("X-User", who)
+			q.Header.Set(CodeHeader, who)
+			w := httptest.NewRecorder()
+			if r.ServeHTTP(w, q); w.Code != status {
+				t.Fatalf("%s %s %s: %d, want %d: %s", who, method, path, w.Code, status, w.Body)
+			}
+			if into != nil {
+				if err := json.Unmarshal(w.Body.Bytes(), into); err != nil {
+					t.Fatal(err, w.Body)
+				}
+			}
+			return w.Body.String()
+		}
+
+		// The first start has the standard roles, a second one adds nothing.
+		again := config
+		again.Router = nil
+		if err := New(again).Init(); err != nil {
+			t.Fatal(err)
+		}
+		roles, err := m.Roles(ctx)
+		if err != nil || len(roles) != len(StandardRoles()) || roles[0].ID != "project_manager" || len(roles[0].Rights) != len(Rights()) || len(roles[4].Rights) != 0 {
+			t.Fatal(roles, err)
+		}
+		for _, name := range []string{"dev", "lead", "pm", "tester", "new"} {
+			call(name, "GET", "/me", "", 200, nil)
+		}
+		for name, role := range map[string]string{"dev": "developer", "lead": "lead_developer", "pm": "project_manager", "tester": "tester"} {
+			call("boss", "PUT", "/people/"+name, `{"role":"`+role+`"}`, 204, nil)
+		}
+		call("boss", "PUT", "/people/new", `{"role":"guest"}`, 400, nil)
+		call("boss", "PUT", "/people/new", `{"role":"king"}`, 400, nil)
+		for _, name := range []string{"dev", "lead", "pm"} {
+			call(name, "PUT", "/people/"+name, `{"role":"manager"}`, 403, nil)
+			call(name, "POST", "/roles", `{"name":"Mine","rights":["all"]}`, 403, nil)
+			call(name, "PUT", "/roles/developer", `{"name":"Developer","rights":["all"]}`, 403, nil)
+		}
+
+		// Customers: developers add and remove them, a tester does not see them.
+		var sok, eve Customer
+		call("tester", "GET", "/customers", "", 403, nil)
+		call("new", "GET", "/customers", "", 403, nil)
+		call("dev", "POST", "/customers", `{"email":"x@example.com"}`, 400, nil)
+		call("dev", "POST", "/customers", `{"name":"Sok","email":"sok@example.com","phone":"012"}`, 200, &sok)
+		call("pm", "POST", "/customers", `{"name":"Eve","email":"eve@example.com"}`, 200, &eve)
+
+		var p, own Project
+		call("lead", "POST", "", `{"name":"Shop"}`, 403, nil)
+		call("pm", "POST", "", `{"name":"Shop","customer":"nobody"}`, 400, nil)
+		call("pm", "POST", "", `{"name":"Shop","customer":"`+sok.ID+`"}`, 200, &p)
+		if p.Client != "Sok" || p.Email != "sok@example.com" || len(p.Code) != 26 {
+			t.Fatal("project", p)
+		}
+		// A project with only a name and an email finds the same customer.
+		if made, err := m.Create(ctx, Project{Name: "Second", Client: "Sok S.", Email: "sok@example.com"}); err != nil || made.Customer != sok.ID {
+			t.Error("customer of a new project", made, err)
+		} else if _, err := m.Change(ctx, made.ID, func(p *Project) error { p.Closed = true; return nil }); err != nil {
+			t.Fatal(err)
+		}
+		path := "/" + p.ID
+
+		// Everybody sees only their own projects, "all" sees every one.
+		call("dev", "GET", path, "", 404, nil)
+		call("pm", "GET", path, "", 200, nil)
+		call("tester", "GET", "/people", "", 403, nil)
+		if text := call("pm", "GET", "/people", "", 200, nil); strings.Contains(text, "@example.com") || strings.Contains(text, `"new"`) {
+			t.Error("a project manager sees too much of the people", text)
+		}
+		call("pm", "PUT", path+"/team/dev", `{"job":"developer"}`, 204, nil)
+		call("pm", "PUT", path+"/team/tester", `{"job":"tester"}`, 204, nil)
+		call("dev", "PUT", path+"/team/lead", `{"job":"lead"}`, 403, nil)
+		call("dev", "PUT", path, `{"stage":"build"}`, 403, nil)
+		call("tester", "POST", path+"/tasks", `{"title":"Test it"}`, 200, nil)
+		if text := call("tester", "GET", path, "", 200, nil); strings.Contains(text, p.Code) || strings.Contains(text, "sok@") || strings.Contains(text, sok.ID) {
+			t.Error("a tester sees the link or the email", text)
+		}
+		if text := call("dev", "GET", path, "", 200, nil); !strings.Contains(text, p.Code) || !strings.Contains(text, `"role":"staff"`) {
+			t.Error("a developer needs the link", text)
+		}
+
+		// The link: with an end, removed, new.
+		var fresh struct{ Code string }
+		call("tester", "POST", path+"/code", `{"days":7}`, 403, nil)
+		call("tester", "DELETE", path+"/code", "", 403, nil)
+		call("dev", "POST", path+"/code", `{"days":-1}`, 400, nil)
+		call("dev", "POST", path+"/code", `{"days":7}`, 200, &fresh)
+		call(p.Code, "GET", "/client", "", 404, nil)
+		call(fresh.Code, "GET", "/client", "", 200, nil)
+		if got, err := m.Project(ctx, p.ID); err != nil || time.Until(time.UnixMilli(got.LinkUntil)).Round(24*time.Hour) != 7*24*time.Hour {
+			t.Error("end of the link", got, err)
+		}
+		if _, err := m.projects.Exec(ctx, "UPDATE {t} SET link_until = ? WHERE id = ?", time.Now().UnixMilli()-1, p.ID); err != nil {
+			t.Fatal(err)
+		}
+		call(fresh.Code, "GET", "/client", "", 410, nil)
+		call(fresh.Code, "POST", "/client/messages", `{"text":"late"}`, 410, nil)
+		if got, err := m.Project(ctx, p.ID); err != nil || got.Code != "" {
+			t.Error("an ended link is still shown", got, err)
+		}
+		call("dev", "POST", path+"/code", "", 200, &fresh)
+		call(fresh.Code, "GET", "/client", "", 200, nil)
+		call("dev", "DELETE", path+"/code", "", 204, nil)
+		call(fresh.Code, "GET", "/client", "", 410, nil)
+		call("dev", "POST", path+"/code", "", 200, &fresh)
+
+		// A change of the customer goes to the project; another customer stops the old link.
+		call("dev", "PUT", "/customers/"+sok.ID, `{"name":"Sok Dara","email":"dara@example.com"}`, 200, nil)
+		if got, err := m.Project(ctx, p.ID); err != nil || got.Client != "Sok Dara" || got.Email != "dara@example.com" || got.Code != fresh.Code {
+			t.Error("changed customer", got, err)
+		}
+		call("dev", "DELETE", "/customers/"+sok.ID, "", 409, nil)
+		call("pm", "PUT", path, `{"customer":"`+eve.ID+`"}`, 200, &own)
+		if own.Client != "Eve" || own.Code != "" || !own.LinkOff {
+			t.Error("other customer", own)
+		}
+		call(fresh.Code, "GET", "/client", "", 410, nil)
+		own = Project{}
+		call("pm", "PUT", path, `{"customer":""}`, 200, &own)
+		if own.Customer != "" || own.Client != "" || own.Email != "" {
+			t.Error("a project without customer keeps the email", own)
+		}
+		call("pm", "PUT", path, `{"customer":"`+eve.ID+`"}`, 200, nil)
+		var list []Customer
+		if call("dev", "GET", "/customers", "", 200, &list); len(list) != 2 || list[0].Name != "Eve" || list[0].Open != 1 || list[1].Projects != 1 || list[1].Open != 0 {
+			t.Error("customers", list)
+		}
+		call("dev", "DELETE", "/customers/"+sok.ID, "", 204, nil)
+		call("dev", "DELETE", "/customers/"+sok.ID, "", 404, nil)
+
+		// Roles: a new one, its rights count at once, one in use stays.
+		var role Role
+		call("boss", "POST", "/roles", `{"name":"Boss of all","rights":["people"]}`, 400, nil)
+		call("boss", "POST", "/roles", `{"name":"Seller","rights":["projects"]}`, 200, &role)
+		call("boss", "PUT", "/people/new", `{"role":"`+role.ID+`"}`, 204, nil)
+		call("boss", "DELETE", "/roles/"+role.ID, "", 409, nil)
+		call("new", "POST", "", `{"name":"Mine"}`, 200, &own)
+		call("new", "GET", "/"+own.ID, "", 200, nil)
+		if text := call("new", "GET", "/customers", "", 200, nil); strings.Contains(text, "@") || !strings.Contains(text, "Eve") {
+			t.Error("a seller chooses a customer by name", text)
+		}
+		call("boss", "PUT", "/roles/"+role.ID, `{"name":"Seller","rights":[]}`, 200, nil)
+		call("new", "POST", "", `{"name":"No"}`, 403, nil)
+		call("boss", "PUT", "/people/new", `{"role":""}`, 204, nil)
+		call("boss", "DELETE", "/roles/"+role.ID, "", 204, nil)
+
+		// Only a closed project can be deleted, with everything in it.
+		call("pm", "DELETE", path, "", 403, nil)
+		call("boss", "DELETE", path, "", 409, nil)
+		call("pm", "PUT", path, `{"closed":true}`, 200, nil)
+		call("boss", "DELETE", path, "", 204, nil)
+		if left, err := m.tasks.Find(ctx, "WHERE project = ?", p.ID); err != nil || len(left) != 0 {
+			t.Error("tasks of a deleted project", left, err)
 		}
 	})
 }

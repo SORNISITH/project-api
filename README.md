@@ -1,6 +1,6 @@
 # project-api: Projects with clients and a team
 
-Clients follow their project with a secret link, approve or reject work and write comments. The team sees its projects and tasks, managers give roles and places. A new account has no access until a manager gives it a role, and can apply for a job.
+Clients follow their project with a secret link, approve or reject work and write comments. The team sees its projects and tasks, managers make roles with rights and give them to people. The link can have an end and can be removed. A new account has no access until a manager gives it a role, and can apply for a job.
 
 ## Configuration
 
@@ -13,7 +13,9 @@ projects := projectapi.New(projectapi.Config{
 err := projects.Init()
 
 p, err := projects.Create(ctx, projectapi.Project{Name: "Shop", Client: "Sok", Email: "user@example.com"})
-link := url + "/client#" + p.Code // for the client
+link := url + "/client#" + p.Code // for the customer, without an end
+code, err := projects.NewLink(ctx, p.ID, time.Now().AddDate(0, 0, 30)) // a new one for 30 days
+err = projects.StopLink(ctx, p.ID)
 ```
 
 ### Config
@@ -28,6 +30,8 @@ link := url + "/client#" + p.Code // for the client
 | `Prefix` | `string` | `"/api/projects"` |
 | `Stages` | `[]string` | `projectapi.DefaultStages()`: new, planning, design, build, testing, launch, care |
 | `Jobs` | `[]string` | `projectapi.DefaultJobs()`: developer, tester, designer, lead |
+| `Roles` | `[]Role` | `projectapi.StandardRoles()`, only for the first start |
+| `NoClientLogin` | `bool` | `false`; `true`: customers have no account, only the link |
 | `Manager` | `func(user authapi.User) bool` | nobody; people with the role `manager` are managers too |
 | `Key` | `[]byte` | none; 32+ secret bytes: the codes of the secret links are encrypted in the database, old ones at the next start |
 | `OnEvent` | `func(ctx, e Event)` | none; send an email |
@@ -52,22 +56,37 @@ projectapi.Config{
 authapi.Config{OnDelete: func(ctx context.Context, u authapi.User) error { return projects.DeleteUser(ctx, u.ID) }}
 ```
 
-## Who sees what
+## Who may what
 
-| | client: secret link or role `guest` | `staff` | `manager` |
+| | Customer: secret link or role `guest` | Team: every role | With a right |
 | --- | --- | --- | --- |
-| projects | their own | their own; name and text of new ones | all |
-| stage, tasks, approvals, messages | yes, without hidden tasks and internal messages | yes | yes |
-| team | how many people for each job | names | names |
-| code, CI/CD, note | no | yes | yes |
-| approve, reject | yes | no | no |
-| tasks | read | add, change | add, change, delete |
-| project, team, roles, approvals, secret link | no | no | yes |
+| projects | their own | their own; name and text of new ones | `all`: every project |
+| stage, tasks, approvals, messages | yes, without hidden tasks and internal messages | yes | |
+| people in the project | how many for each job | names | `team`: add, take out |
+| code, CI/CD, note | no | yes | |
+| approve, reject | yes | no | |
+| tasks | read | add, change | `tasks`: delete |
+| ask for approval | no | no | `approvals` |
+| make and change projects | no | no | `projects` |
+| customers, their emails and links | no | no | `customers` |
+| people, roles, delete a closed project | no | no | only a manager |
+
+| Role at the first start | Rights |
+| --- | --- |
+| `project_manager` | all of them |
+| `lead_developer` | `team`, `customers`, `approvals`, `tasks` |
+| `developer` | `customers` |
+| `designer` | `approvals` |
+| `tester` | none |
+| `support` | `all`, `customers` |
 
 ## API
 
 - `projectapi.New(config Config) *Module`, `(m *Module) Init() error`
-- `Create(ctx, Project) (Project, error)`, `Project(ctx, id)`, `Change(ctx, id, func(p *Project) error)`, `NewCode(ctx, id) (string, error)`
+- `Create(ctx, Project) (Project, error)`, `Project(ctx, id)`, `Change(ctx, id, func(p *Project) error)`, `Delete(ctx, id) error`: only a closed one
+- `NewLink(ctx, id, until time.Time) (string, error)`, `StopLink(ctx, id) error`, `NewCode(ctx, id) (string, error)`: a link without an end
+- `Customers(ctx)`, `SaveCustomer(ctx, Customer) (Customer, error)`, `DeleteCustomer(ctx, id) error`: not with open projects
+- `Roles(ctx)`, `SaveRole(ctx, Role) (Role, error)`, `DeleteRole(ctx, id) error`: not while somebody has it; `Rights()`, `(p Person) May(right) bool`
 - `Person(ctx, user) (Person, error)`, `People(ctx)`, `Apply(ctx, user, Person)`, `SetRole(ctx, userID, role)`, `SetMember(ctx, projectID, userID, job)`, `DeleteUser(ctx, userID)`
 - `SaveTask(ctx, Task) (Task, error)`, `Task(ctx, projectID, id)`
 - `Ask(ctx, projectID, Approval) (Approval, error)`, `Answer(ctx, projectID, id, name, yes, text) error`, `Write(ctx, projectID, Message) error`
@@ -77,22 +96,25 @@ authapi.Config{OnDelete: func(ctx context.Context, u authapi.User) error { retur
 
 | Method | Path | Returns |
 | --- | --- | --- |
-| `GET` | `/api/projects/client`, header `X-Project-Code` | the project for the client |
+| `GET` | `/api/projects/client`, header `X-Project-Code` | the project for the customer; `404` wrong code, `410` ended or removed |
 | `POST` | `/api/projects/client/messages` `{"text": ""}` | `204` |
 | `POST` | `/api/projects/client/approvals/:id` `{"yes": false, "text": "why"}` | `204`; `409` answered already |
 | `GET` | `/api/projects/me` | person, projects, own tasks, new projects |
 | `POST` | `/api/projects/apply` `{"name": "", "job": "developer", "skills": "", "link": "", "about": ""}` | person |
-| `GET` `POST` `PUT` | `/api/projects/:id` | project; `POST` without ID; `409` someone else changed it |
+| `GET` `POST` `PUT` `DELETE` | `/api/projects/:id` `{"name": "", "customer": "id", "stage": "build", "closed": false}` | project; `POST` without ID; `409` someone else changed it, or not closed before `DELETE` |
 | `POST` | `/api/projects/:id/messages` `{"text": "", "internal": true}` | `204` |
 | `POST` `PUT` `DELETE` | `/api/projects/:id/tasks[/:task]` `{"title": "", "state": "todo", "user": "", "due": "", "hidden": false}` | task |
 | `POST` `DELETE` | `/api/projects/:id/approvals[/:approval]` `{"title": "", "text": "", "link": ""}` | approval; `POST` with ID: the answer of a signed-in client |
-| `POST` | `/api/projects/:id/code` | `{"code": ""}`, the old link stops |
+| `POST` | `/api/projects/:id/code` `{"days": 30}` | `{"code": ""}`, the old link stops; `0` or no body: no end |
+| `DELETE` | `/api/projects/:id/code` | `204`, the link stops |
+| `GET` `POST` `PUT` `DELETE` | `/api/projects/customers[/:customer]` `{"name": "", "company": "", "email": "", "phone": "", "note": ""}` | customers / customer; `409` open projects |
+| `POST` `PUT` `DELETE` | `/api/projects/roles[/:role]` `{"name": "Seller", "rights": ["projects"]}` | role; `409` somebody has it |
 | `PUT` | `/api/projects/:id/team/:user` `{"job": "tester"}` | `204`; `""` takes the person out |
-| `GET` `PUT` | `/api/projects/people[/:user]` `{"role": "staff"}` | people / `204` |
+| `GET` `PUT` | `/api/projects/people[/:user]` `{"role": "developer"}` | people / `204` |
 
 ## Limits
 
 - Without `Key` everybody who reads the database can open the links. With another `Key` the links still work, but the team cannot copy them: make new ones.
 - Who has the secret link is the client: send it only to them, make a new one when it is lost.
-- Lists: 500 projects and people, 1000 tasks, 200 approvals and messages of a project.
+- Lists: 500 projects and people, 1000 customers, 100 roles, 1000 tasks, 200 approvals and messages of a project.
 - `ci` is a link, the state of a build is not read.

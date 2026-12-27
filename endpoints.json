@@ -1,4 +1,6 @@
 [
   {"method": "GET", "path": "/api/projects/client", "label": "Project of a client", "description": "Without the secret code.", "expect_status": 404, "expect_body": "\"error\""},
-  {"method": "GET", "path": "/api/projects/me", "label": "Dashboard", "description": "Needs a login.", "expect_status": 401}
+  {"method": "GET", "path": "/api/projects/me", "label": "Dashboard", "description": "Needs a login.", "expect_status": 401},
+  {"method": "GET", "path": "/api/projects/customers", "label": "Customers", "description": "Needs a login.", "expect_status": 401},
+  {"method": "DELETE", "path": "/api/projects/roles/tester", "label": "Delete a role", "description": "Needs a login.", "expect_status": 401}
 ]

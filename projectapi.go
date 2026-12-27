@@ -26,9 +26,9 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
-// Roles of a person; "" = signed up, a manager decides.
+// Fixed roles of a person, more are in Roles; "" = signed up, a manager decides.
 const (
-	Guest   = "guest" // a client: sees the projects they are in
+	Guest   = "guest" // a customer with an account: sees the projects they are in
 	Staff   = "staff" // works on the projects they are in
 	Manager = "manager"
 )
@@ -44,26 +44,30 @@ const (
 
 // Person [Public]: an account that opened the team page.
 type Person struct {
-	ID        string `json:"id" db:"id,key,size=64"` // user ID
-	Name      string `json:"name" db:"name,size=100"`
-	Email     string `json:"email" db:"email,size=254"`
-	Role      string `json:"role" db:"role,size=20,index"` // Guest, Staff, Manager or ""
-	Job       string `json:"job" db:"job,size=40"`         // the job they apply for
-	Skills    string `json:"skills" db:"skills,size=500"`
-	Link      string `json:"link" db:"link,size=500"`
-	About     string `json:"about" db:"about"`
-	AppliedAt int64  `json:"applied_at" db:"applied_at"` // 0 = did not apply
-	CreatedAt int64  `json:"created_at" db:"created_at,index"`
+	ID        string   `json:"id" db:"id,key,size=64"` // user ID
+	Name      string   `json:"name" db:"name,size=100"`
+	Email     string   `json:"email" db:"email,size=254"`
+	Role      string   `json:"role" db:"role,size=20,index"` // Guest, Staff, Manager, the ID of a Role or ""
+	Job       string   `json:"job" db:"job,size=40"`         // the job they apply for
+	Skills    string   `json:"skills" db:"skills,size=500"`
+	Link      string   `json:"link" db:"link,size=500"`
+	About     string   `json:"about" db:"about"`
+	AppliedAt int64    `json:"applied_at" db:"applied_at"` // 0 = did not apply
+	CreatedAt int64    `json:"created_at" db:"created_at,index"`
+	Rights    []string `json:"rights" db:"-"` // of the role
 }
 
 // Project [Public]: the work for one client.
 type Project struct {
 	ID        string `json:"id" db:"id,key,size=40"`
-	Code      string `json:"code,omitempty" db:"code,size=40,unique"` // secret, for the link of the client; only managers get it; with Config.Key only its hash is in the database
+	Code      string `json:"code,omitempty" db:"code,size=40,unique"` // secret, for the link of the customer, "" when it has ended; needs RightCustomers; with Config.Key only its hash is in the database
 	Sealed    string `json:"-" db:"sealed,size=200"`                  // the encrypted code
 	Name      string `json:"name" db:"name,size=200"`
-	Client    string `json:"client" db:"client,size=100"`
-	Email     string `json:"email,omitempty" db:"email,size=254"` // of the client, only for managers
+	LinkUntil int64  `json:"link_until" db:"link_until"`                     // the link works until this time, 0 = no end
+	LinkOff   bool   `json:"link_off" db:"link_off"`                         // the link was removed
+	Customer  string `json:"customer,omitempty" db:"customer,size=40,index"` // ID, needs RightCustomers or RightProjects
+	Client    string `json:"client" db:"client,size=100"`                    // name of the customer
+	Email     string `json:"email,omitempty" db:"email,size=254"`            // of the customer, needs RightCustomers
 	Summary   string `json:"summary" db:"summary,size=2000"`
 	Stage     string `json:"stage" db:"stage,size=40,index"` // one of Config.Stages
 	Due       string `json:"due" db:"due,size=10"`           // "2026-12-31"
@@ -128,7 +132,8 @@ type Message struct {
 // View [Public]: a project as one person may see it.
 type View struct {
 	Project   Project        `json:"project"`
-	Role      string         `json:"role"` // Guest, Staff or Manager: what the viewer may do
+	Role      string         `json:"role"`   // Guest, Staff or Manager
+	Rights    []string       `json:"rights"` // what the viewer may do
 	Stages    []string       `json:"stages"`
 	Workers   map[string]int `json:"workers"` // {"developer": 2, "tester": 1}
 	Team      []Member       `json:"team"`    // names, not for the client
@@ -142,6 +147,8 @@ type Dashboard struct {
 	Me       Person    `json:"me"`
 	Jobs     []string  `json:"jobs"`
 	Stages   []string  `json:"stages"`
+	Roles    []Role    `json:"roles"`
+	Guests   bool      `json:"guests"` // customers may have an account
 	Projects []Project `json:"projects"`
 	Incoming []Project `json:"incoming"` // new projects without a team place for this person
 	Tasks    []Task    `json:"tasks"`    // open tasks of this person
@@ -163,20 +170,22 @@ type Frontend interface {
 
 // Config [Public]: settings and dependencies.
 type Config struct {
-	Router      gin.IRouter                        // r, or nil -> no routes
-	Auth        authapi.Authenticator              // required with Router
-	DB          *sql.DB                            // required
-	Dialect     string                             // "sqlite" (default) | "postgres" | "mysql"
-	TablePrefix string                             // "nz_project_" (default)
-	Prefix      string                             // "/api/projects" (default)
-	Stages      []string                           // projectapi.DefaultStages() (default), the first one is for new projects
-	Jobs        []string                           // projectapi.DefaultJobs() (default)
-	Manager     func(user authapi.User) bool       // func(u authapi.User) bool { return perms.Can(u.ID, "projects", "manage") }; use only the ID
-	Key         []byte                             // 32+ secret bytes, kit.Key: encrypts the codes of the secret links; nil -> readable in the database
-	OnEvent     func(ctx context.Context, e Event) // send an email
-	Limit       gin.HandlerFunc                    // guardapi.Limit(60, 60) (default), for the secret link
-	UI          Frontend                           // projectui.New(projectui.Config{}), or nil -> no pages
-	Logger      *slog.Logger                       // slog.Default() (default)
+	Router        gin.IRouter                        // r, or nil -> no routes
+	Auth          authapi.Authenticator              // required with Router
+	DB            *sql.DB                            // required
+	Dialect       string                             // "sqlite" (default) | "postgres" | "mysql"
+	TablePrefix   string                             // "nz_project_" (default)
+	Prefix        string                             // "/api/projects" (default)
+	Stages        []string                           // projectapi.DefaultStages() (default), the first one is for new projects
+	Jobs          []string                           // projectapi.DefaultJobs() (default)
+	Roles         []Role                             // projectapi.StandardRoles() (default), only for the first start; change them on the page
+	NoClientLogin bool                               // true: no account for customers, only the link
+	Manager       func(user authapi.User) bool       // func(u authapi.User) bool { return perms.Can(u.ID, "projects", "manage") }; use only the ID
+	Key           []byte                             // 32+ secret bytes, kit.Key: encrypts the codes of the secret links; nil -> readable in the database
+	OnEvent       func(ctx context.Context, e Event) // send an email
+	Limit         gin.HandlerFunc                    // guardapi.Limit(60, 60) (default), for the secret link
+	UI            Frontend                           // projectui.New(projectui.Config{}), or nil -> no pages
+	Logger        *slog.Logger                       // slog.Default() (default)
 }
 
 // Module [Public]: saves projects, tasks, approvals and messages.
@@ -188,6 +197,8 @@ type Module struct {
 	tasks     dbtable.Table[Task]
 	approvals dbtable.Table[Approval]
 	messages  dbtable.Table[Message]
+	customers dbtable.Table[Customer]
+	roles     dbtable.Table[Role]
 }
 
 // Error [Public]: a message for the user with its HTTP status.
@@ -229,6 +240,9 @@ func New(config Config) *Module {
 	if len(config.Jobs) == 0 {
 		config.Jobs = DefaultJobs()
 	}
+	if config.Roles == nil {
+		config.Roles = StandardRoles()
+	}
 	if config.Manager == nil {
 		config.Manager = func(authapi.User) bool { return false }
 	}
@@ -245,6 +259,8 @@ func New(config Config) *Module {
 	m.tasks = table[Task](config, "tasks")
 	m.approvals = table[Approval](config, "approvals")
 	m.messages = table[Message](config, "messages")
+	m.customers = table[Customer](config, "customers")
+	m.roles = table[Role](config, "roles")
 	return m
 }
 
@@ -261,8 +277,11 @@ func (m *Module) Init() error {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()
-	if err := errors.Join(m.people.Sync(ctx), m.projects.Sync(ctx), m.members.Sync(ctx), m.tasks.Sync(ctx), m.approvals.Sync(ctx), m.messages.Sync(ctx)); err != nil {
+	if err := errors.Join(m.people.Sync(ctx), m.projects.Sync(ctx), m.members.Sync(ctx), m.tasks.Sync(ctx), m.approvals.Sync(ctx), m.messages.Sync(ctx), m.customers.Sync(ctx), m.roles.Sync(ctx)); err != nil {
 		return fmt.Errorf("project-api: %w", err)
+	}
+	if err := m.seedRoles(ctx); err != nil {
+		return fmt.Errorf("project-api: first roles: %w", err)
 	}
 	if err := m.sealOld(ctx); err != nil {
 		return fmt.Errorf("project-api: encrypt the links: %w", err)
@@ -351,9 +370,15 @@ func (m *Module) Person(ctx context.Context, user authapi.User) (Person, error) 
 			}
 		}
 	}
-	if err == nil && m.config.Manager(user) {
-		p.Role = Manager
+	if err != nil {
+		return p, err
 	}
+	if m.config.Manager(user) {
+		p.Role = Manager
+	} else if p.Role == Guest && m.config.NoClientLogin {
+		p.Role = ""
+	}
+	p.Rights, err = m.rights(ctx, p.Role)
 	return p, err
 }
 
@@ -389,20 +414,17 @@ func (m *Module) People(ctx context.Context) ([]Person, error) {
 	for i, p := range all {
 		if m.fixed(p) {
 			all[i].Role = Manager
+		} else if p.Role == Guest && m.config.NoClientLogin {
+			all[i].Role = ""
 		}
 	}
 	return all, err
 }
 
-// fixed [Private]: tells if the app itself says that a person is a manager.
-func (m *Module) fixed(p Person) bool {
-	return m.config.Manager(authapi.User{ID: p.ID, Username: p.Name, Email: p.Email})
-}
-
 // SetRole [Public]: gives a person a role, "" takes it away; the change counts at once.
 func (m *Module) SetRole(ctx context.Context, userID, role string) error {
-	if role != "" && role != Guest && role != Staff && role != Manager {
-		return bad("unknown role")
+	if err := m.known(ctx, role); err != nil {
+		return err
 	}
 	p, err := one(m.people.Find(ctx, "WHERE id = ?", userID))
 	if err != nil || p.Role == role {
@@ -445,25 +467,33 @@ func (m *Module) check(p *Project) error {
 	return nil
 }
 
-// Create [Public]: saves a new project in the first stage.
+// Create [Public]: saves a new project in the first stage; Client and Email without Customer add the customer.
 func (m *Module) Create(ctx context.Context, p Project) (Project, error) {
-	p.ID, p.Code, p.Closed, p.CreatedAt = newID(), newID(), false, time.Now().UnixMilli()
+	p.ID, p.Code, p.Closed, p.LinkOff, p.CreatedAt = newID(), newID(), false, false, time.Now().UnixMilli()
 	p.UpdatedAt = p.CreatedAt
 	if p.Stage == "" {
 		p.Stage = m.config.Stages[0]
 	}
-	if err := m.check(&p); err != nil {
+	if err := errors.Join(m.useCustomer(ctx, &p), m.check(&p)); err != nil {
 		return p, err
+	}
+	if p.Customer == "" {
+		if err := m.newCustomer(ctx, &p); err != nil {
+			return p, err
+		}
 	}
 	row := p
 	row.Code, row.Sealed = m.seal(p.ID, p.Code)
 	return p, m.projects.Insert(ctx, row)
 }
 
-// Project [Public]: returns a project with its secret code; the code is empty when Config.Key is another one now.
+// Project [Public]: returns a project with its secret code; the code is empty when the link has ended, or when Config.Key is another one now.
 func (m *Module) Project(ctx context.Context, id string) (Project, error) {
 	p, err := one(m.projects.Find(ctx, "WHERE id = ?", id))
 	p.Code, p.Sealed = m.unseal(p), ""
+	if !p.active() {
+		p.Code = ""
+	}
 	return p, err
 }
 
@@ -477,13 +507,21 @@ func (m *Module) Change(ctx context.Context, id string, change func(p *Project) 
 	if err := change(&p); err != nil {
 		return old, err
 	}
-	if err := m.check(&p); err != nil {
+	if err := errors.Join(m.useCustomer(ctx, &p), m.check(&p)); err != nil {
 		return old, err
+	}
+	p.LinkUntil, p.LinkOff = old.LinkUntil, old.LinkOff
+	// the customer from before must not see the work for the next one
+	if old.Customer != "" && p.Customer != old.Customer {
+		p.LinkOff, old.Code = true, ""
+		if p.Customer == "" { // no email to the one from before
+			p.Client, p.Email = "", ""
+		}
 	}
 	p.ID, p.Code, p.CreatedAt, p.UpdatedAt = old.ID, old.Code, old.CreatedAt, max(time.Now().UnixMilli(), old.UpdatedAt+1)
 	// updated_at guards the row: two people who change it together do not lose a change.
-	n, err := m.projects.Exec(ctx, "UPDATE {t} SET name = ?, client = ?, email = ?, summary = ?, stage = ?, due = ?, design = ?, preview = ?, live = ?, repo = ?, ci = ?, note = ?, closed = ?, updated_at = ? WHERE id = ? AND updated_at = ?",
-		p.Name, p.Client, p.Email, p.Summary, p.Stage, p.Due, p.Design, p.Preview, p.Live, p.Repo, p.CI, p.Note, p.Closed, p.UpdatedAt, old.ID, old.UpdatedAt)
+	n, err := m.projects.Exec(ctx, "UPDATE {t} SET name = ?, customer = ?, link_off = ?, client = ?, email = ?, summary = ?, stage = ?, due = ?, design = ?, preview = ?, live = ?, repo = ?, ci = ?, note = ?, closed = ?, updated_at = ? WHERE id = ? AND updated_at = ?",
+		p.Name, p.Customer, p.LinkOff, p.Client, p.Email, p.Summary, p.Stage, p.Due, p.Design, p.Preview, p.Live, p.Repo, p.CI, p.Note, p.Closed, p.UpdatedAt, old.ID, old.UpdatedAt)
 	if err != nil {
 		return old, err
 	}
@@ -499,15 +537,9 @@ func (m *Module) Change(ctx context.Context, id string, change func(p *Project) 
 	return p, nil
 }
 
-// NewCode [Public]: makes a new secret link, the old one stops working.
+// NewCode [Public]: makes a new secret link without an end, the old one stops working.
 func (m *Module) NewCode(ctx context.Context, id string) (string, error) {
-	code := newID()
-	hash, sealed := m.seal(id, code)
-	n, err := m.projects.Exec(ctx, "UPDATE {t} SET code = ?, sealed = ? WHERE id = ?", hash, sealed, id)
-	if err == nil && n == 0 {
-		err = ErrNotFound
-	}
-	return code, err
+	return m.NewLink(ctx, id, time.Time{})
 }
 
 // SetMember [Public]: gives a person a job in a project, "" takes the person out.
@@ -525,6 +557,9 @@ func (m *Module) SetMember(ctx context.Context, projectID, userID, job string) e
 	p, err := one(m.people.Find(ctx, "WHERE id = ?", userID))
 	if err != nil {
 		return err
+	}
+	if p.Role == Guest && m.config.NoClientLogin {
+		p.Role = ""
 	}
 	if p.Role == Guest {
 		job = ClientJob
@@ -646,16 +681,16 @@ func (m *Module) write(ctx context.Context, p Project, message Message) error {
 	return m.messages.Insert(ctx, message)
 }
 
-// role [Private]: returns what a person may do in a project; ErrNotFound for everybody else.
-func (m *Module) role(ctx context.Context, who Person, projectID string) (string, error) {
-	if who.Role == Manager {
-		return Manager, nil
+// place [Private]: checks that a person may see a project; ErrNotFound for everybody else.
+func (m *Module) place(ctx context.Context, who Person, projectID string) error {
+	if who.May(RightAll) {
+		return nil
 	}
 	if who.Role == "" {
-		return "", ErrNotFound
+		return ErrNotFound
 	}
 	_, err := one(m.members.Find(ctx, "WHERE id = ?", projectID+":"+who.ID))
-	return who.Role, err
+	return err
 }
 
 // View [Public]: returns a project for a role: a Guest gets no names, no code links and nothing internal.
@@ -664,7 +699,14 @@ func (m *Module) View(ctx context.Context, projectID, role string) (View, error)
 	if err != nil {
 		return View{}, err
 	}
-	v := View{Role: role, Stages: m.config.Stages, Workers: map[string]int{}}
+	who := Person{Role: role}
+	if who.Rights, err = m.rights(ctx, role); err != nil {
+		return View{}, err
+	}
+	v := View{Role: role, Rights: who.Rights, Stages: m.config.Stages, Workers: map[string]int{}}
+	if role != Guest && role != Manager {
+		v.Role = Staff
+	}
 	// The database leaves out what the client must not see.
 	hidden, internal := "", ""
 	if role == Guest {
@@ -682,9 +724,7 @@ func (m *Module) View(ctx context.Context, projectID, role string) (View, error)
 			v.Workers[one.Job]++
 		}
 	}
-	if role != Manager {
-		p.Code, p.Email = "", ""
-	}
+	p = m.forEyes(p, who)
 	if role == Guest {
 		p.Repo, p.CI, p.Note, team = "", "", "", nil
 		for i := range tasks {
@@ -695,16 +735,32 @@ func (m *Module) View(ctx context.Context, projectID, role string) (View, error)
 	return v, nil
 }
 
+// forEyes [Private]: takes out what only people with a right see.
+func (m *Module) forEyes(p Project, who Person) Project {
+	if !who.May(RightCustomers) {
+		p.Code, p.Email = "", ""
+		if !who.May(RightProjects) {
+			p.Customer = ""
+		}
+	}
+	return p
+}
+
 // Dashboard [Public]: returns the projects and open tasks of a person; without a role nothing but the person.
 func (m *Module) Dashboard(ctx context.Context, who Person) (Dashboard, error) {
-	d := Dashboard{Me: who, Jobs: m.config.Jobs, Stages: m.config.Stages, Projects: []Project{}, Incoming: []Project{}, Tasks: []Task{}}
+	d := Dashboard{Me: who, Jobs: m.config.Jobs, Stages: m.config.Stages, Roles: []Role{}, Guests: !m.config.NoClientLogin, Projects: []Project{}, Incoming: []Project{}, Tasks: []Task{}}
 	if who.Role == "" {
 		return d, nil
 	}
 	const order = " ORDER BY closed, updated_at DESC, id LIMIT 500"
 	mine := "id IN (SELECT project FROM " + m.members.Name + " WHERE user_id = ?)"
 	var err error
-	if who.Role == Manager {
+	if who.Role != Guest {
+		if d.Roles, err = m.Roles(ctx); err != nil {
+			return d, err
+		}
+	}
+	if who.May(RightAll) {
 		d.Projects, err = m.projects.Find(ctx, order)
 	} else {
 		d.Projects, err = m.projects.Find(ctx, "WHERE "+mine+order, who.ID)
@@ -712,7 +768,7 @@ func (m *Module) Dashboard(ctx context.Context, who Person) (Dashboard, error) {
 	if err != nil {
 		return d, err
 	}
-	if who.Role == Staff {
+	if who.Role != Guest && !who.May(RightAll) {
 		if d.Incoming, err = m.projects.Find(ctx, "WHERE stage = ? AND closed = FALSE AND NOT "+mine+order, m.config.Stages[0], who.ID); err != nil {
 			return d, err
 		}
@@ -722,10 +778,8 @@ func (m *Module) Dashboard(ctx context.Context, who Person) (Dashboard, error) {
 		}
 	}
 	for i := range d.Projects {
+		d.Projects[i] = m.forEyes(d.Projects[i], who)
 		d.Projects[i].Code = ""
-		if who.Role != Manager {
-			d.Projects[i].Email = ""
-		}
 		if who.Role == Guest {
 			d.Projects[i].Repo, d.Projects[i].CI, d.Projects[i].Note = "", "", ""
 		}

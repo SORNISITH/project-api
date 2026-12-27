@@ -3,6 +3,8 @@ package projectapi
 import (
 	"errors"
 	"net/http"
+	"slices"
+	"time"
 
 	"github.com/gin-gonic/gin"
 )
@@ -21,18 +23,27 @@ func (m *Module) routes() {
 	in := r.Group("", m.config.Auth.RequireAuth())
 	in.GET("/me", m.as("", m.handleMe))
 	in.POST("/apply", m.handleApply)
-	in.GET("/people", m.as(Manager, m.handlePeople))
+	in.GET("/people", m.as(RightTeam, m.handlePeople))
 	in.PUT("/people/:one", m.as(Manager, m.handleRole))
-	in.POST("", m.as(Manager, m.handleCreate))
+	in.POST("/roles", m.as(Manager, m.handleSaveRole))
+	in.PUT("/roles/:one", m.as(Manager, m.handleSaveRole))
+	in.DELETE("/roles/:one", m.as(Manager, m.handleDeleteRole))
+	in.GET("/customers", m.as("", m.handleCustomers))
+	in.POST("/customers", m.as(RightCustomers, m.handleSaveCustomer))
+	in.PUT("/customers/:one", m.as(RightCustomers, m.handleSaveCustomer))
+	in.DELETE("/customers/:one", m.as(RightCustomers, m.handleDeleteCustomer))
+	in.POST("", m.as(RightProjects, m.handleCreate))
 	in.GET("/:id", m.inside(Guest, m.handleView))
-	in.PUT("/:id", m.inside(Manager, m.handleChange))
-	in.POST("/:id/code", m.inside(Manager, m.handleCode))
-	in.PUT("/:id/team/:one", m.inside(Manager, m.handleMember))
+	in.PUT("/:id", m.inside(RightProjects, m.handleChange))
+	in.DELETE("/:id", m.inside(Manager, m.handleDelete))
+	in.POST("/:id/code", m.inside(RightCustomers, m.handleCode))
+	in.DELETE("/:id/code", m.inside(RightCustomers, m.handleStopCode))
+	in.PUT("/:id/team/:one", m.inside(RightTeam, m.handleMember))
 	in.POST("/:id/tasks", m.inside(Staff, m.handleTask))
 	in.PUT("/:id/tasks/:one", m.inside(Staff, m.handleTask))
-	in.DELETE("/:id/tasks/:one", m.inside(Manager, m.handleDeleteTask))
-	in.POST("/:id/approvals", m.inside(Manager, m.handleAsk))
-	in.DELETE("/:id/approvals/:one", m.inside(Manager, m.handleTakeBack))
+	in.DELETE("/:id/tasks/:one", m.inside(RightTasks, m.handleDeleteTask))
+	in.POST("/:id/approvals", m.inside(RightApprovals, m.handleAsk))
+	in.DELETE("/:id/approvals/:one", m.inside(RightApprovals, m.handleTakeBack))
 	in.POST("/:id/approvals/:one", m.inside(Guest, m.handleAnswer))
 	in.POST("/:id/messages", m.inside(Guest, m.handleMessage))
 }
@@ -77,17 +88,21 @@ func (m *Module) byCode(next func(c *gin.Context, p Project)) gin.HandlerFunc {
 			m.answer(c, nil, err)
 			return
 		}
+		if !p.active() {
+			m.answer(c, nil, &Error{http.StatusGone, "this link has ended, ask us for a new one"})
+			return
+		}
 		p.Code, p.Sealed = code, ""
 		next(c, p)
 	}
 }
 
-// as [Private]: finds the signed-in person; role Manager lets only managers in.
-func (m *Module) as(role string, next func(c *gin.Context, who Person)) gin.HandlerFunc {
+// as [Private]: finds the signed-in person; right "" lets everybody in, Manager only managers.
+func (m *Module) as(right string, next func(c *gin.Context, who Person)) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		user, _ := m.config.Auth.CurrentUser(c)
 		who, err := m.Person(c.Request.Context(), user)
-		if err == nil && role == Manager && who.Role != Manager {
+		if err == nil && right != "" && !who.May(right) {
 			err = ErrRefused
 		}
 		if err != nil {
@@ -98,11 +113,11 @@ func (m *Module) as(role string, next func(c *gin.Context, who Person)) gin.Hand
 	}
 }
 
-// inside [Private]: lets in who has a place in the project :id and at least this role.
-func (m *Module) inside(least string, next func(c *gin.Context, who Person)) gin.HandlerFunc {
+// inside [Private]: lets in who has a place in the project :id and this right; Guest = everybody there, Staff = the team.
+func (m *Module) inside(right string, next func(c *gin.Context, who Person)) gin.HandlerFunc {
 	return m.as("", func(c *gin.Context, who Person) {
-		role, err := m.role(c.Request.Context(), who, c.Param("id"))
-		if err == nil && (least == Manager && role != Manager || least == Staff && role == Guest) {
+		err := m.place(c.Request.Context(), who, c.Param("id"))
+		if err == nil && right != Guest && (who.Role == Guest || right != Staff && !who.May(right)) {
 			err = ErrRefused
 		}
 		if err != nil {
@@ -168,8 +183,15 @@ func (m *Module) handleApply(c *gin.Context) {
 }
 
 // handlePeople [Route]: GET /api/projects/people
-func (m *Module) handlePeople(c *gin.Context, _ Person) {
+func (m *Module) handlePeople(c *gin.Context, who Person) {
 	people, err := m.People(c.Request.Context())
+	if who.Role != Manager {
+		// To choose somebody for a project the name is enough.
+		people = slices.DeleteFunc(people, func(p Person) bool { return p.Role == "" })
+		for i, p := range people {
+			people[i] = Person{ID: p.ID, Name: p.Name, Role: p.Role}
+		}
+	}
 	m.answer(c, people, err)
 }
 
@@ -182,12 +204,73 @@ func (m *Module) handleRole(c *gin.Context, _ Person) {
 }
 
 // handleCreate [Route]: POST /api/projects
-func (m *Module) handleCreate(c *gin.Context, _ Person) {
+func (m *Module) handleCreate(c *gin.Context, who Person) {
 	var p Project
-	if body(c, &p) {
-		p, err := m.Create(c.Request.Context(), p)
-		m.answer(c, p, err)
+	if !body(c, &p) {
+		return
 	}
+	p, err := m.Create(c.Request.Context(), p)
+	if err == nil && !who.May(RightAll) {
+		// Without a place the project would be invisible for the person who made it.
+		job := m.config.Jobs[0]
+		if slices.Contains(m.config.Jobs, "lead") {
+			job = "lead"
+		}
+		err = m.SetMember(c.Request.Context(), p.ID, who.ID, job)
+	}
+	m.answer(c, m.forEyes(p, who), err)
+}
+
+// handleDelete [Route]: DELETE /api/projects/:id
+func (m *Module) handleDelete(c *gin.Context, _ Person) {
+	m.answer(c, nil, m.Delete(c.Request.Context(), c.Param("id")))
+}
+
+// handleSaveRole [Route]: POST /api/projects/roles  PUT /api/projects/roles/:one
+func (m *Module) handleSaveRole(c *gin.Context, _ Person) {
+	var in struct {
+		Name   string
+		Rights []string
+	}
+	if body(c, &in) {
+		r, err := m.SaveRole(c.Request.Context(), Role{ID: c.Param("one"), Name: in.Name, Rights: in.Rights})
+		m.answer(c, r, err)
+	}
+}
+
+// handleDeleteRole [Route]: DELETE /api/projects/roles/:one
+func (m *Module) handleDeleteRole(c *gin.Context, _ Person) {
+	m.answer(c, nil, m.DeleteRole(c.Request.Context(), c.Param("one")))
+}
+
+// handleCustomers [Route]: GET /api/projects/customers
+func (m *Module) handleCustomers(c *gin.Context, who Person) {
+	if !who.May(RightCustomers) && !who.May(RightProjects) {
+		m.answer(c, nil, ErrRefused)
+		return
+	}
+	all, err := m.Customers(c.Request.Context())
+	if !who.May(RightCustomers) {
+		// To choose a customer for a project the name is enough.
+		for i, one := range all {
+			all[i] = Customer{ID: one.ID, Name: one.Name, Company: one.Company}
+		}
+	}
+	m.answer(c, all, err)
+}
+
+// handleSaveCustomer [Route]: POST /api/projects/customers  PUT /api/projects/customers/:one
+func (m *Module) handleSaveCustomer(c *gin.Context, _ Person) {
+	var in struct{ Name, Company, Email, Phone, Note string }
+	if body(c, &in) {
+		customer, err := m.SaveCustomer(c.Request.Context(), Customer{ID: c.Param("one"), Name: in.Name, Company: in.Company, Email: in.Email, Phone: in.Phone, Note: in.Note})
+		m.answer(c, customer, err)
+	}
+}
+
+// handleDeleteCustomer [Route]: DELETE /api/projects/customers/:one
+func (m *Module) handleDeleteCustomer(c *gin.Context, _ Person) {
+	m.answer(c, nil, m.DeleteCustomer(c.Request.Context(), c.Param("one")))
 }
 
 // handleView [Route]: GET /api/projects/:id
@@ -197,16 +280,16 @@ func (m *Module) handleView(c *gin.Context, who Person) {
 }
 
 // handleChange [Route]: PUT /api/projects/:id
-func (m *Module) handleChange(c *gin.Context, _ Person) {
+func (m *Module) handleChange(c *gin.Context, who Person) {
 	var in struct {
-		Name, Client, Email, Summary, Stage, Due, Design, Preview, Live, Repo, CI, Note *string
-		Closed                                                                          *bool
+		Name, Customer, Client, Email, Summary, Stage, Due, Design, Preview, Live, Repo, CI, Note *string
+		Closed                                                                                    *bool
 	}
 	if !body(c, &in) {
 		return
 	}
 	p, err := m.Change(c.Request.Context(), c.Param("id"), func(p *Project) error {
-		for _, pair := range [][2]*string{{in.Name, &p.Name}, {in.Client, &p.Client}, {in.Email, &p.Email}, {in.Summary, &p.Summary}, {in.Stage, &p.Stage}, {in.Due, &p.Due},
+		for _, pair := range [][2]*string{{in.Name, &p.Name}, {in.Customer, &p.Customer}, {in.Client, &p.Client}, {in.Email, &p.Email}, {in.Summary, &p.Summary}, {in.Stage, &p.Stage}, {in.Due, &p.Due},
 			{in.Design, &p.Design}, {in.Preview, &p.Preview}, {in.Live, &p.Live}, {in.Repo, &p.Repo}, {in.CI, &p.CI}, {in.Note, &p.Note}} {
 			if pair[0] != nil {
 				*pair[1] = *pair[0]
@@ -217,13 +300,30 @@ func (m *Module) handleChange(c *gin.Context, _ Person) {
 		}
 		return nil
 	})
-	m.answer(c, p, err)
+	m.answer(c, m.forEyes(p, who), err)
 }
 
 // handleCode [Route]: POST /api/projects/:id/code
 func (m *Module) handleCode(c *gin.Context, _ Person) {
-	code, err := m.NewCode(c.Request.Context(), c.Param("id"))
+	var in struct{ Days int }
+	if c.Request.ContentLength != 0 && !body(c, &in) {
+		return
+	}
+	if in.Days < 0 || in.Days > 3650 {
+		m.answer(c, nil, bad("days: 1 to 3650, 0 = no end"))
+		return
+	}
+	until := time.Time{}
+	if in.Days > 0 {
+		until = time.Now().AddDate(0, 0, in.Days)
+	}
+	code, err := m.NewLink(c.Request.Context(), c.Param("id"), until)
 	m.answer(c, gin.H{"code": code}, err)
+}
+
+// handleStopCode [Route]: DELETE /api/projects/:id/code
+func (m *Module) handleStopCode(c *gin.Context, _ Person) {
+	m.answer(c, nil, m.StopLink(c.Request.Context(), c.Param("id")))
 }
 
 // handleMember [Route]: PUT /api/projects/:id/team/:one
