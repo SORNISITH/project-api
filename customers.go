@@ -168,6 +168,7 @@ func (m *Module) Delete(ctx context.Context, id string) error {
 		_, b := m.tasks.In(tx).Exec(ctx, "DELETE FROM {t} WHERE project = ?", id)
 		_, c := m.approvals.In(tx).Exec(ctx, "DELETE FROM {t} WHERE project = ?", id)
 		_, d := m.messages.In(tx).Exec(ctx, "DELETE FROM {t} WHERE project = ?", id)
-		return errors.Join(a, b, c, d)
+		_, e := m.logs.In(tx).Exec(ctx, "DELETE FROM {t} WHERE project = ?", id)
+		return errors.Join(a, b, c, d, e)
 	})
 }

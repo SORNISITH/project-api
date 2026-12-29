@@ -47,14 +47,16 @@ type Person struct {
 	ID        string   `json:"id" db:"id,key,size=64"` // user ID
 	Name      string   `json:"name" db:"name,size=100"`
 	Email     string   `json:"email" db:"email,size=254"`
-	Role      string   `json:"role" db:"role,size=20,index"` // Guest, Staff, Manager, the ID of a Role or ""
+	Role      string   `json:"role" db:"role,size=20,index"` // the first of Roles: Guest, Staff, Manager, the ID of a Role or ""
+	More      string   `json:"-" db:"more_roles,size=1000"`  // the other roles: "tester,devops"
+	Roles     []string `json:"roles" db:"-"`                 // all roles
 	Job       string   `json:"job" db:"job,size=40"`         // the job they apply for
 	Skills    string   `json:"skills" db:"skills,size=500"`
 	Link      string   `json:"link" db:"link,size=500"`
 	About     string   `json:"about" db:"about"`
 	AppliedAt int64    `json:"applied_at" db:"applied_at"` // 0 = did not apply
 	CreatedAt int64    `json:"created_at" db:"created_at,index"`
-	Rights    []string `json:"rights" db:"-"` // of the role
+	Rights    []string `json:"rights" db:"-"` // of all roles together
 }
 
 // Project [Public]: the work for one client.
@@ -102,6 +104,18 @@ type Task struct {
 	Due       string `json:"due" db:"due,size=10"`
 	Hidden    bool   `json:"hidden,omitempty" db:"hidden"` // the client does not see it
 	CreatedAt int64  `json:"created_at" db:"created_at,index"`
+	DoneAt    int64  `json:"done_at" db:"done_at"` // 0 = not done, or done before this was saved
+}
+
+// Log [Public]: what somebody did in a project, only for the team.
+type Log struct {
+	ID        string `json:"id" db:"id,key,size=40"`
+	Project   string `json:"-" db:"project,size=40,index"`
+	Name      string `json:"name" db:"name,size=100"`
+	Kind      string `json:"kind" db:"kind,size=20"` // "task_state", "stage", "person_in" ...
+	Text      string `json:"text" db:"text,size=200"`
+	Value     string `json:"value" db:"value,size=40"` // the new state, stage or job
+	CreatedAt int64  `json:"created_at" db:"created_at,index"`
 }
 
 // Approval [Public]: a question for the client: yes or no.
@@ -140,6 +154,7 @@ type View struct {
 	Tasks     []Task         `json:"tasks"`
 	Approvals []Approval     `json:"approvals"`
 	Messages  []Message      `json:"messages"` // newest first, 200 at most
+	Log       []Log          `json:"log"`      // newest first, 200 at most, not for the client
 }
 
 // Dashboard [Public]: the start page of a signed-in person.
@@ -199,6 +214,7 @@ type Module struct {
 	messages  dbtable.Table[Message]
 	customers dbtable.Table[Customer]
 	roles     dbtable.Table[Role]
+	logs      dbtable.Table[Log]
 }
 
 // Error [Public]: a message for the user with its HTTP status.
@@ -221,7 +237,9 @@ func DefaultStages() []string {
 }
 
 // DefaultJobs [Public]: jobs in a project.
-func DefaultJobs() []string { return []string{"developer", "tester", "designer", "lead"} }
+func DefaultJobs() []string {
+	return []string{"developer", "tester", "designer", "lead", "devops", "security"}
+}
 
 // New [Public]: creates the module.
 func New(config Config) *Module {
@@ -261,6 +279,7 @@ func New(config Config) *Module {
 	m.messages = table[Message](config, "messages")
 	m.customers = table[Customer](config, "customers")
 	m.roles = table[Role](config, "roles")
+	m.logs = table[Log](config, "log")
 	return m
 }
 
@@ -277,7 +296,7 @@ func (m *Module) Init() error {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()
-	if err := errors.Join(m.people.Sync(ctx), m.projects.Sync(ctx), m.members.Sync(ctx), m.tasks.Sync(ctx), m.approvals.Sync(ctx), m.messages.Sync(ctx), m.customers.Sync(ctx), m.roles.Sync(ctx)); err != nil {
+	if err := errors.Join(m.people.Sync(ctx), m.projects.Sync(ctx), m.members.Sync(ctx), m.tasks.Sync(ctx), m.approvals.Sync(ctx), m.messages.Sync(ctx), m.customers.Sync(ctx), m.roles.Sync(ctx), m.logs.Sync(ctx)); err != nil {
 		return fmt.Errorf("project-api: %w", err)
 	}
 	if err := m.seedRoles(ctx); err != nil {
@@ -373,12 +392,8 @@ func (m *Module) Person(ctx context.Context, user authapi.User) (Person, error) 
 	if err != nil {
 		return p, err
 	}
-	if m.config.Manager(user) {
-		p.Role = Manager
-	} else if p.Role == Guest && m.config.NoClientLogin {
-		p.Role = ""
-	}
-	p.Rights, err = m.rights(ctx, p.Role)
+	m.wear(&p, m.config.Manager(user))
+	p.Rights, err = m.rights(ctx, p.Roles...)
 	return p, err
 }
 
@@ -412,26 +427,51 @@ func (m *Module) Apply(ctx context.Context, user authapi.User, in Person) (Perso
 func (m *Module) People(ctx context.Context) ([]Person, error) {
 	all, err := m.people.Find(ctx, "ORDER BY CASE WHEN role = '' THEN 0 ELSE 1 END, applied_at DESC, created_at DESC, id LIMIT 500")
 	for i, p := range all {
-		if m.fixed(p) {
-			all[i].Role = Manager
-		} else if p.Role == Guest && m.config.NoClientLogin {
-			all[i].Role = ""
-		}
+		m.wear(&all[i], m.fixed(p))
 	}
 	return all, err
 }
 
-// SetRole [Public]: gives a person a role, "" takes it away; the change counts at once.
+// SetRole [Public]: gives a person this one role, "" takes all away; the change counts at once.
 func (m *Module) SetRole(ctx context.Context, userID, role string) error {
-	if err := m.known(ctx, role); err != nil {
-		return err
+	return m.SetRoles(ctx, userID, role)
+}
+
+// SetRoles [Public]: gives a person these roles, the rights of all of them count together; none takes the access away.
+func (m *Module) SetRoles(ctx context.Context, userID string, roles ...string) error {
+	kept := []string{}
+	for _, role := range roles {
+		if err := m.known(ctx, role); err != nil {
+			return err
+		}
+		if role != "" && !slices.Contains(kept, role) {
+			kept = append(kept, role)
+		}
+	}
+	if len(kept) > 1 {
+		if slices.Contains(kept, Guest) {
+			return bad("a client cannot have other roles")
+		}
+		if len(kept) > 20 {
+			return bad("20 roles at most")
+		}
+		kept = slices.DeleteFunc(kept, func(role string) bool { return role == Staff })
 	}
 	p, err := one(m.people.Find(ctx, "WHERE id = ?", userID))
-	if err != nil || p.Role == role {
+	if err != nil {
 		return err
 	}
 	if m.fixed(p) {
-		return bad("the settings of the app make this person a manager")
+		if !slices.Contains(kept, Manager) {
+			return bad("the settings of the app make this person a manager")
+		}
+		kept = slices.DeleteFunc(kept, func(role string) bool { return role == Manager })
+	} else if i := slices.Index(kept, Manager); i > 0 {
+		kept = slices.Insert(slices.Delete(kept, i, i+1), 0, Manager)
+	}
+	role, more := "", ""
+	if len(kept) > 0 {
+		role, more = kept[0], strings.Join(kept[1:], ",")
 	}
 	return dbtable.Tx(ctx, m.config.DB, func(tx *sql.Tx) error {
 		// A client who becomes staff, or the other way round, must not keep the places of the old role.
@@ -440,7 +480,7 @@ func (m *Module) SetRole(ctx context.Context, userID, role string) error {
 				return err
 			}
 		}
-		_, err := m.people.In(tx).Exec(ctx, "UPDATE {t} SET role = ? WHERE id = ?", role, userID)
+		_, err := m.people.In(tx).Exec(ctx, "UPDATE {t} SET role = ?, more_roles = ? WHERE id = ?", role, more, userID)
 		return err
 	})
 }
@@ -596,10 +636,14 @@ func (m *Module) SaveTask(ctx context.Context, t Task) (Task, error) {
 		}
 	}
 	if t.ID == "" {
-		t.ID, t.CreatedAt = newID(), time.Now().UnixMilli()
+		t.ID, t.CreatedAt, t.DoneAt = newID(), time.Now().UnixMilli(), 0
+		if t.State == Done {
+			t.DoneAt = t.CreatedAt
+		}
 		return t, m.tasks.Insert(ctx, t)
 	}
-	if _, err := m.tasks.Exec(ctx, "UPDATE {t} SET title = ?, text = ?, state = ?, user_id = ?, due = ?, hidden = ? WHERE id = ? AND project = ?", t.Title, t.Text, t.State, t.User, t.Due, t.Hidden, t.ID, t.Project); err != nil {
+	// done_at comes first: MySQL changes the columns from left to right
+	if _, err := m.tasks.Exec(ctx, "UPDATE {t} SET done_at = CASE WHEN ? <> 'done' THEN 0 WHEN state <> 'done' THEN ? ELSE done_at END, title = ?, text = ?, state = ?, user_id = ?, due = ?, hidden = ? WHERE id = ? AND project = ?", t.State, time.Now().UnixMilli(), t.Title, t.Text, t.State, t.User, t.Due, t.Hidden, t.ID, t.Project); err != nil {
 		return t, err
 	}
 	return m.Task(ctx, t.Project, t.ID)
@@ -651,6 +695,7 @@ func (m *Module) Answer(ctx context.Context, projectID, id, name string, yes boo
 	if n == 0 {
 		return &Error{http.StatusConflict, "this is answered already"}
 	}
+	m.log(ctx, p.ID, name, state, a.Title, "")
 	m.tell(ctx, Event{Kind: "answer", For: "team", Project: p, Text: state + ": " + a.Title + "\n" + text})
 	return nil
 }
@@ -681,6 +726,13 @@ func (m *Module) write(ctx context.Context, p Project, message Message) error {
 	return m.messages.Insert(ctx, message)
 }
 
+// log [Private]: keeps what somebody did; the work is saved already, so a problem here stops nothing.
+func (m *Module) log(ctx context.Context, projectID, name, kind, text, value string) {
+	if err := m.logs.Insert(ctx, Log{ID: newID(), Project: projectID, Name: name, Kind: kind, Text: text, Value: value, CreatedAt: time.Now().UnixMilli()}); err != nil {
+		m.config.Logger.Error("project log", "error", err)
+	}
+}
+
 // place [Private]: checks that a person may see a project; ErrNotFound for everybody else.
 func (m *Module) place(ctx context.Context, who Person, projectID string) error {
 	if who.May(RightAll) {
@@ -695,14 +747,20 @@ func (m *Module) place(ctx context.Context, who Person, projectID string) error 
 
 // View [Public]: returns a project for a role: a Guest gets no names, no code links and nothing internal.
 func (m *Module) View(ctx context.Context, projectID, role string) (View, error) {
+	rights, err := m.rights(ctx, role)
+	if err != nil {
+		return View{}, err
+	}
+	return m.view(ctx, projectID, Person{Role: role, Rights: rights})
+}
+
+// view [Private]: returns a project for a person.
+func (m *Module) view(ctx context.Context, projectID string, who Person) (View, error) {
 	p, err := m.Project(ctx, projectID)
 	if err != nil {
 		return View{}, err
 	}
-	who := Person{Role: role}
-	if who.Rights, err = m.rights(ctx, role); err != nil {
-		return View{}, err
-	}
+	role := who.Role
 	v := View{Role: role, Rights: who.Rights, Stages: m.config.Stages, Workers: map[string]int{}}
 	if role != Guest && role != Manager {
 		v.Role = Staff
@@ -729,6 +787,11 @@ func (m *Module) View(ctx context.Context, projectID, role string) (View, error)
 		p.Repo, p.CI, p.Note, team = "", "", "", nil
 		for i := range tasks {
 			tasks[i].Text, tasks[i].User = "", ""
+		}
+	}
+	if role != Guest {
+		if v.Log, err = m.logs.Find(ctx, "WHERE project = ? ORDER BY created_at DESC, id LIMIT 200", p.ID); err != nil {
+			return v, err
 		}
 	}
 	v.Project, v.Team, v.Tasks, v.Approvals, v.Messages = p, team, tasks, approvals, messages

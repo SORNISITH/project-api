@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -44,7 +45,7 @@ func eachDatabase(t *testing.T, test func(t *testing.T, db *sql.DB, dialect, pre
 			}
 			prefix := fmt.Sprintf("nz_t%d_", time.Now().UnixNano()%1e10)
 			t.Cleanup(func() {
-				for _, table := range []string{"people", "projects", "members", "tasks", "approvals", "messages", "customers", "roles"} {
+				for _, table := range []string{"people", "projects", "members", "tasks", "approvals", "messages", "customers", "roles", "log"} {
 					if _, err := db.DB.Exec("DROP TABLE IF EXISTS " + prefix + table); err != nil {
 						t.Error(err)
 					}
@@ -150,11 +151,42 @@ func TestProjectStory(t *testing.T) {
 			t.Error("task", task)
 		}
 		call("dev", "DELETE", path+"/tasks/"+task.ID, "", 403, nil)
+
+		// The time when a task is done: set once, kept by other changes, gone when it is opened again.
+		call("dev", "PUT", path+"/tasks/"+task.ID, `{"state":"done"}`, 200, &task)
+		at := task.DoneAt
+		if call("dev", "PUT", path+"/tasks/"+task.ID, `{"text":"inner words, done"}`, 200, &task); at == 0 || task.DoneAt != at {
+			t.Error("time of a finished task", at, task.DoneAt)
+		}
+		call("dev", "PUT", path+"/tasks/"+task.ID, `{"text":"inner words, done"}`, 200, nil) // nothing new, not in the log
+		if call("dev", "PUT", path+"/tasks/"+task.ID, `{"state":"testing"}`, 200, &task); task.DoneAt != 0 {
+			t.Error("an open task has an end", task)
+		}
 		call("dev", "PUT", path, `{"stage":"build"}`, 403, nil)
 		call("dev", "POST", path+"/messages", `{"text":"the client is late","internal":true}`, 204, nil)
 		call("dev", "POST", path+"/messages", `{"text":"the cart is ready"}`, 204, nil)
 		call("boss", "PUT", path, `{"stage":"flying"}`, 400, nil)
 		call("boss", "PUT", path, `{"stage":"build"}`, 200, nil)
+
+		// The log: newest first, who did what.
+		var seen View
+		call("dev", "GET", path, "", 200, &seen)
+		did := []string{}
+		for _, l := range seen.Log {
+			did = append(did, l.Kind+" "+l.Value)
+			if l.Name == "" || l.Kind == "task_state" && l.Text != "Cart" {
+				t.Error("log", l)
+			}
+		}
+		slices.Sort(did)
+		for _, want := range []string{"stage build", "task_state done", "person_in developer", "task_added "} {
+			if !slices.Contains(did, want) {
+				t.Error("not in the log:", want, did)
+			}
+		}
+		if n := len(slices.DeleteFunc(did, func(s string) bool { return s != "task_changed " })); n != 1 {
+			t.Error("changed tasks in the log", n)
+		}
 
 		// The client: only the secret link, and nothing internal.
 		var ask Approval
@@ -168,7 +200,7 @@ func TestProjectStory(t *testing.T) {
 				t.Error("the client sees", secret)
 			}
 		}
-		if v.Role != Guest || v.Workers["developer"] != 1 || len(v.Tasks) != 1 || len(v.Approvals) != 1 || len(v.Messages) != 2 || v.Project.Stage != "build" {
+		if v.Role != Guest || v.Log != nil || v.Workers["developer"] != 1 || len(v.Tasks) != 1 || len(v.Approvals) != 1 || len(v.Messages) != 2 || v.Project.Stage != "build" {
 			t.Error("client view", text)
 		}
 		call(p.Code, "POST", "/client/approvals/"+ask.ID, `{}`, 400, nil)
@@ -292,6 +324,33 @@ func TestRolesCustomersAndLinks(t *testing.T) {
 				}
 			}
 			return w.Body.String()
+		}
+
+		// A manager looks as another role: fewer rights, nothing is saved. For others the header does nothing.
+		look := func(who, role, method, path string, status int) string {
+			t.Helper()
+			q := httptest.NewRequest(method, "/api/projects"+path, strings.NewReader(`{"name":"X"}`))
+			q.Header.Set("X-User", who)
+			q.Header.Set(ViewHeader, role)
+			w := httptest.NewRecorder()
+			if r.ServeHTTP(w, q); w.Code != status {
+				t.Fatalf("%s as %s %s %s: %d, want %d: %s", who, role, method, path, w.Code, status, w.Body)
+			}
+			return w.Body.String()
+		}
+		if me := look("boss", "tester", "GET", "/me", 200); !strings.Contains(me, `"role":"tester","rights":[]`) && !strings.Contains(me, `"role":"tester"`) {
+			t.Error(me)
+		}
+		look("boss", "tester", "GET", "/people", 403)
+		look("boss", "tester", "GET", "/customers", 403)
+		look("boss", "developer", "GET", "/customers", 200)
+		look("boss", "project_manager", "POST", "", 403)
+		look("boss", "project_manager", "POST", "/roles", 403)
+		look("boss", "manager", "GET", "/me", 400)
+		look("boss", "nothing", "GET", "/people", 403)
+		look("viewer", "project_manager", "GET", "/people", 403)
+		if me := look("viewer", "project_manager", "GET", "/me", 200); strings.Contains(me, `"role":"project_manager"`) {
+			t.Error(me)
 		}
 
 		// The first start has the standard roles, a second one adds nothing.
@@ -425,11 +484,58 @@ func TestRolesCustomersAndLinks(t *testing.T) {
 		call("boss", "PUT", "/people/new", `{"role":""}`, 204, nil)
 		call("boss", "DELETE", "/roles/"+role.ID, "", 204, nil)
 
+		// Many roles: the rights of all count, a client has only one, nobody loses the own admin role.
+		for _, r := range StandardRoles() {
+			if r.Duty == "" {
+				t.Error("no duty", r.ID)
+			}
+		}
+		call("boss", "PUT", "/people/new", `{"roles":["tester","sales","staff","designer","sales"]}`, 204, nil)
+		var many Dashboard
+		if call("new", "GET", "/me", "", 200, &many); strings.Join(many.Me.Roles, ",") != "tester,sales,designer" || strings.Join(many.Me.Rights, ",") != "projects,customers,approvals" {
+			t.Error("many roles", many.Me)
+		}
+		call("boss", "DELETE", "/roles/designer", "", 409, nil)
+		call("boss", "PUT", "/people/new", `{"roles":["tester","king"]}`, 400, nil)
+		call("boss", "PUT", "/people/new", `{"roles":["tester","manager"]}`, 204, nil)
+		if call("new", "GET", "/me", "", 200, &many); many.Me.Role != Manager || len(many.Me.Roles) != 2 || len(many.Me.Rights) != len(Rights()) {
+			t.Error("admin and tester", many.Me)
+		}
+		call("new", "PUT", "/people/new", `{"roles":["tester"]}`, 400, nil)
+		call("boss", "PUT", "/people/boss", `{"roles":["developer"]}`, 400, nil)
+		call("boss", "PUT", "/people/boss", `{"roles":["developer","manager"]}`, 204, nil)
+		if call("boss", "GET", "/me", "", 200, &many); strings.Join(many.Me.Roles, ",") != "manager,developer" {
+			t.Error("roles of the first admin", many.Me)
+		}
+		call("boss", "PUT", "/people/new", `{"roles":[]}`, 204, nil)
+		call("new", "GET", "/customers", "", 403, nil)
+
+		// Roles from before the duties: they get them once, changed rights stay.
+		_, a := m.roles.Exec(ctx, "DELETE FROM {t} WHERE id = 'devops'")
+		_, b := m.roles.Exec(ctx, "UPDATE {t} SET duty = '', rights = 'team,customers,approvals,tasks' WHERE id = 'lead_developer'")
+		_, c := m.roles.Exec(ctx, "UPDATE {t} SET duty = '', rights = 'tasks' WHERE id = 'support'")
+		_, d := m.roles.Exec(ctx, "UPDATE {t} SET duty = ''")
+		if err := errors.Join(a, b, c, d, m.seedRoles(ctx), m.seedRoles(ctx)); err != nil {
+			t.Fatal(err)
+		}
+		roles, err = m.Roles(ctx)
+		if err != nil || len(roles) != len(StandardRoles()) {
+			t.Error("roles after the update", len(roles), err)
+		}
+		for _, r := range roles {
+			if r.Duty == "" || r.ID == "lead_developer" && !slices.Contains(r.Rights, RightAll) || r.ID == "support" && r.Saved != "tasks" {
+				t.Error("old role", r)
+			}
+		}
+
 		// Only a closed project can be deleted, with everything in it.
 		call("pm", "DELETE", path, "", 403, nil)
 		call("boss", "DELETE", path, "", 409, nil)
 		call("pm", "PUT", path, `{"closed":true}`, 200, nil)
 		call("boss", "DELETE", path, "", 204, nil)
+		if left, err := m.logs.Find(ctx, "WHERE project = ?", p.ID); err != nil || len(left) != 0 {
+			t.Error("log of a deleted project", left, err)
+		}
 		if left, err := m.tasks.Find(ctx, "WHERE project = ?", p.ID); err != nil || len(left) != 0 {
 			t.Error("tasks of a deleted project", left, err)
 		}

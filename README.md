@@ -69,16 +69,22 @@ authapi.Config{OnDelete: func(ctx context.Context, u authapi.User) error { retur
 | ask for approval | no | no | `approvals` |
 | make and change projects | no | no | `projects` |
 | customers, their emails and links | no | no | `customers` |
+| log: who did what, 200 lines | no | yes | |
 | people, roles, delete a closed project | no | no | only a manager |
 
 | Role at the first start | Rights |
 | --- | --- |
 | `project_manager` | all of them |
-| `lead_developer` | `team`, `customers`, `approvals`, `tasks` |
+| `lead_developer` | `all`, `team`, `customers`, `approvals`, `tasks` |
 | `developer` | `customers` |
 | `designer` | `approvals` |
 | `tester` | none |
+| `devops`, `security` | `all` |
+| `sales` | `projects`, `customers` |
 | `support` | `all`, `customers` |
+
+- One person can have many roles: `{"roles": ["developer", "tester"]}`, the rights of all of them count together.
+- Each role has a `duty`: what it is responsible for. Older databases get the duties and the new roles once.
 
 ## API
 
@@ -87,7 +93,7 @@ authapi.Config{OnDelete: func(ctx context.Context, u authapi.User) error { retur
 - `NewLink(ctx, id, until time.Time) (string, error)`, `StopLink(ctx, id) error`, `NewCode(ctx, id) (string, error)`: a link without an end
 - `Customers(ctx)`, `SaveCustomer(ctx, Customer) (Customer, error)`, `DeleteCustomer(ctx, id) error`: not with open projects
 - `Roles(ctx)`, `SaveRole(ctx, Role) (Role, error)`, `DeleteRole(ctx, id) error`: not while somebody has it; `Rights()`, `(p Person) May(right) bool`
-- `Person(ctx, user) (Person, error)`, `People(ctx)`, `Apply(ctx, user, Person)`, `SetRole(ctx, userID, role)`, `SetMember(ctx, projectID, userID, job)`, `DeleteUser(ctx, userID)`
+- `Person(ctx, user) (Person, error)`, `People(ctx)`, `Apply(ctx, user, Person)`, `SetRole(ctx, userID, role)`, `SetRoles(ctx, userID, roles...)`, `SetMember(ctx, projectID, userID, job)`, `DeleteUser(ctx, userID)`
 - `SaveTask(ctx, Task) (Task, error)`, `Task(ctx, projectID, id)`
 - `Ask(ctx, projectID, Approval) (Approval, error)`, `Answer(ctx, projectID, id, name, yes, text) error`, `Write(ctx, projectID, Message) error`
 - `View(ctx, projectID, role) (View, error)`, `Dashboard(ctx, Person) (Dashboard, error)`
@@ -96,6 +102,7 @@ authapi.Config{OnDelete: func(ctx context.Context, u authapi.User) error { retur
 
 | Method | Path | Returns |
 | --- | --- | --- |
+| `GET` | every path for the team, header `X-View-As: developer` | a manager sees the answer for this role; other methods answer `403`, nothing is saved |
 | `GET` | `/api/projects/client`, header `X-Project-Code` | the project for the customer; `404` wrong code, `410` ended or removed |
 | `POST` | `/api/projects/client/messages` `{"text": ""}` | `204` |
 | `POST` | `/api/projects/client/approvals/:id` `{"yes": false, "text": "why"}` | `204`; `409` answered already |
@@ -108,9 +115,9 @@ authapi.Config{OnDelete: func(ctx context.Context, u authapi.User) error { retur
 | `POST` | `/api/projects/:id/code` `{"days": 30}` | `{"code": ""}`, the old link stops; `0` or no body: no end |
 | `DELETE` | `/api/projects/:id/code` | `204`, the link stops |
 | `GET` `POST` `PUT` `DELETE` | `/api/projects/customers[/:customer]` `{"name": "", "company": "", "email": "", "phone": "", "note": ""}` | customers / customer; `409` open projects |
-| `POST` `PUT` `DELETE` | `/api/projects/roles[/:role]` `{"name": "Seller", "rights": ["projects"]}` | role; `409` somebody has it |
+| `POST` `PUT` `DELETE` | `/api/projects/roles[/:role]` `{"name": "Seller", "duty": "Finds customers.", "rights": ["projects"]}` | role; `409` somebody has it |
 | `PUT` | `/api/projects/:id/team/:user` `{"job": "tester"}` | `204`; `""` takes the person out |
-| `GET` `PUT` | `/api/projects/people[/:user]` `{"role": "developer"}` | people / `204` |
+| `GET` `PUT` | `/api/projects/people[/:user]` `{"roles": ["developer", "tester"]}` or `{"role": "developer"}` | people / `204` |
 
 ## Limits
 
