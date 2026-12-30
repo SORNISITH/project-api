@@ -1,5 +1,7 @@
 # project-api: Projects with clients and a team
 
+**[Example](https://sornisith.github.io/example/project-api)**
+
 Clients follow their project with a secret link, approve or reject work and write comments. The team sees its projects and tasks, managers make roles with rights and give them to people. The link can have an end and can be removed. A new account has no access until a manager gives it a role, and can apply for a job.
 
 ## Configuration
